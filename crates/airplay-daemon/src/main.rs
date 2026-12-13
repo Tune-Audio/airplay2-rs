@@ -243,6 +243,7 @@ async fn connect_by_route(
     device: Device,
     config: StreamConfig,
     pin: Option<&str>,
+    pin_client_id: Option<&str>,
 ) -> Result<Connection, CoreError> {
     match route {
         PairingRoute::PairVerify => Connection::connect_with_saved_identity(device, config)
@@ -253,7 +254,12 @@ async fn connect_by_route(
             Connection::connect_with_pin_pairing(device, config, TRANSIENT_PIN).await
         }
         PairingRoute::UserPinPairing => {
-            Connection::connect_with_pin_pairing(device, config, pin.unwrap_or(TRANSIENT_PIN)).await
+            let pin = pin.unwrap_or(TRANSIENT_PIN);
+            match pin_client_id {
+                // The identity that asked for the code on `/pair-pin-start`.
+                Some(id) => Connection::connect_with_pin_pairing_as(device, config, pin, id).await,
+                None => Connection::connect_with_pin_pairing(device, config, pin).await,
+            }
         }
     }
 }
@@ -266,13 +272,24 @@ async fn connect_by_route(
 /// A bare request (no HKP, no AirPlay User-Agent, no Content-Length) left
 /// an Apple TV 4 on tvOS 27.2.1 without any code on screen
 /// (tune-server-rust#9379).
-async fn pair_pin_start(ip: &str, port: u16) -> Result<reqwest::StatusCode, reqwest::Error> {
+///
+/// `client_id` is the sender identity of the pair-setup that will follow
+/// with the typed code: like owntone (`request_headers_add`), the same
+/// `DACP-ID` / `Client-Instance` go on both requests, so the receiver sees
+/// the code it showed come back from the sender it showed it to.
+async fn pair_pin_start(ip: &str, port: u16, client_id: &str) -> Result<reqwest::StatusCode, reqwest::Error> {
     let url = format!("http://{}:{}/pair-pin-start", ip, port);
+    let instance = client_id.replace(':', "");
     let resp = reqwest::Client::new()
         .post(&url)
         .header("User-Agent", "AirPlay/745.83")
         .header("Connection", "keep-alive")
         .header("X-Apple-HKP", "3")
+        .header("X-Apple-Client-Name", "Rust AirPlay Sender")
+        .header("X-Apple-Device-ID", client_id)
+        .header("DACP-ID", instance.as_str())
+        .header("Client-Instance", instance.as_str())
+        .header("Active-Remote", "1234567890")
         .header("Content-Type", "application/octet-stream")
         // hyper n'écrit pas de Content-Length pour un corps vide.
         .header("Content-Length", "0")
@@ -280,6 +297,51 @@ async fn pair_pin_start(ip: &str, port: u16) -> Result<reqwest::StatusCode, reqw
         .send()
         .await?;
     Ok(resp.status())
+}
+
+/// The receiver `connect` talks to: only its address and identifier are
+/// known; the features are those of an AirPlay 2 receiver.
+fn receiver(device_id: DeviceId, ip: IpAddr, port: u16) -> Device {
+    let features = Features::from_txt_value("0x4A7FCA00,0x3C354BD0").unwrap_or_default();
+    Device {
+        id: device_id,
+        name: "AirPlay Device".into(),
+        model: "Unknown".into(),
+        manufacturer: None,
+        serial_number: None,
+        addresses: vec![ip],
+        port,
+        features,
+        required_sender_features: None,
+        public_key: None,
+        source_version: Default::default(),
+        firmware_version: None,
+        os_version: None,
+        protocol_version: None,
+        requires_password: false,
+        status_flags: 0,
+        access_control: None,
+        pairing_identity: None,
+        system_pairing_identity: None,
+        bluetooth_address: None,
+        homekit_home_id: None,
+        group_id: None,
+        is_group_leader: false,
+        group_public_name: None,
+        group_contains_discoverable_leader: false,
+        home_group_id: None,
+        household_id: None,
+        parent_group_id: None,
+        parent_group_contains_discoverable_leader: false,
+        tight_sync_id: None,
+        raop_port: None,
+        raop_encryption_types: None,
+        raop_codecs: None,
+        raop_transport: None,
+        raop_metadata_types: None,
+        raop_digest_auth: false,
+        vodka_version: None,
+    }
 }
 
 fn emit(event: Event) {
@@ -326,6 +388,9 @@ async fn async_main() {
 
     let mut connection: Option<Connection> = None;
     let mut device_name = String::new();
+    // tune-server-rust#9379 — sender identity announced on the last
+    // `/pair-pin-start`, reused by the pair-setup with the typed code.
+    let mut pin_client_id: Option<String> = None;
 
     emit(Event::simple("ready"));
 
@@ -367,7 +432,9 @@ async fn async_main() {
                     emit(Event::error("ip required")); continue;
                 };
                 let port = cmd.port.unwrap_or(7000);
-                match pair_pin_start(ip, port).await {
+                let client_id = airplay_client::generate_device_id();
+                pin_client_id = Some(client_id.clone());
+                match pair_pin_start(ip, port, &client_id).await {
                     Ok(status) if status.is_success() => {
                         let mut ev = Event::simple("pin_requested");
                         ev.ip = Some(ip.clone());
@@ -390,50 +457,11 @@ async fn async_main() {
                 let typed_pin = user_pin(cmd.pin.as_deref());
                 let dev_id_str = cmd.device_id.as_deref().unwrap_or("00:00:00:00:00:00");
 
-                let features = Features::from_txt_value("0x4A7FCA00,0x3C354BD0").unwrap_or_default();
                 let device_id = match DeviceId::from_mac_string(dev_id_str) {
                     Ok(id) => id,
                     Err(e) => { emit(Event::error(&format!("invalid device_id: {e}"))); continue; }
                 };
-                let device = Device {
-                    id: device_id,
-                    name: "AirPlay Device".into(),
-                    model: "Unknown".into(),
-                    manufacturer: None,
-                    serial_number: None,
-                    addresses: vec![ip],
-                    port,
-                    features,
-                    required_sender_features: None,
-                    public_key: None,
-                    source_version: Default::default(),
-                    firmware_version: None,
-                    os_version: None,
-                    protocol_version: None,
-                    requires_password: false,
-                    status_flags: 0,
-                    access_control: None,
-                    pairing_identity: None,
-                    system_pairing_identity: None,
-                    bluetooth_address: None,
-                    homekit_home_id: None,
-                    group_id: None,
-                    is_group_leader: false,
-                    group_public_name: None,
-                    group_contains_discoverable_leader: false,
-                    home_group_id: None,
-                    household_id: None,
-                    parent_group_id: None,
-                    parent_group_contains_discoverable_leader: false,
-                    tight_sync_id: None,
-                    raop_port: None,
-                    raop_encryption_types: None,
-                    raop_codecs: None,
-                    raop_transport: None,
-                    raop_metadata_types: None,
-                    raop_digest_auth: false,
-                    vodka_version: None,
-                };
+                let device = receiver(device_id, ip, port);
 
                 let audio_format = AudioFormat::default();
                 let asc = if audio_format.codec == AudioCodec::Alac {
@@ -462,7 +490,7 @@ async fn async_main() {
                 let mut failures: Vec<(PairingRoute, CoreError)> = Vec::new();
                 let mut connected = None;
                 for route in routes {
-                    match connect_by_route(route, device.clone(), config.clone(), typed_pin).await {
+                    match connect_by_route(route, device.clone(), config.clone(), typed_pin, pin_client_id.as_deref()).await {
                         Ok(conn) => {
                             connected = Some((route, conn));
                             break;
@@ -735,7 +763,7 @@ mod tests {
             sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
             String::from_utf8_lossy(&req).to_ascii_lowercase()
         });
-        let status = pair_pin_start("127.0.0.1", port).await.unwrap();
+        let status = pair_pin_start("127.0.0.1", port, "AA:BB:CC:DD:EE:FF").await.unwrap();
         assert!(status.is_success());
         let req = receiver.await.unwrap();
         assert!(req.starts_with("post /pair-pin-start "), "{req}");
@@ -743,5 +771,91 @@ mod tests {
         assert!(req.contains("\r\nuser-agent: airplay/"), "no AirPlay User-Agent in {req}");
         assert!(req.contains("\r\ncontent-type: application/octet-stream\r\n"), "{req}");
         assert!(req.contains("\r\ncontent-length: 0\r\n"), "{req}");
+    }
+
+    /// Reads one HTTP/RTSP request (head and body) from `sock`, lowercased.
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 4096];
+        let mut req = Vec::new();
+        loop {
+            if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&req[..end]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if req.len() >= end + 4 + len {
+                    return head;
+                }
+            }
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return String::from_utf8_lossy(&req).to_ascii_lowercase();
+            }
+            req.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+        req.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':')).map(str::trim)
+    }
+
+    /// tune-server-rust#9379 — Apple TV 4 (tvOS 27.2.1): the code typed after
+    /// « Pair » must reach the receiver from the sender that asked for it.
+    /// owntone sends `/pair-pin-start` and the pair-setup that follows on a
+    /// new connection under one `DACP-ID` / `Client-Instance`; the daemon
+    /// sent the first with none and the second under a fresh random one.
+    #[tokio::test]
+    async fn typed_code_pair_setup_keeps_the_pin_start_identity_9379() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let receiver_task = tokio::spawn(async move {
+            // 1. POST /pair-pin-start (HTTP)
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let pin_start = read_request(&mut sock).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            drop(sock);
+            // 2. New connection: GET /info, then POST /pair-setup (M1)
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let info = read_request(&mut sock).await;
+            assert!(info.starts_with("get /info "), "{info}");
+            sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            let m1 = read_request(&mut sock).await;
+            drop(sock);
+            (pin_start, m1)
+        });
+
+        let client_id = airplay_client::generate_device_id();
+        let status = pair_pin_start("127.0.0.1", port, &client_id).await.unwrap();
+        assert!(status.is_success());
+        let target = DeviceId::from_mac_string("AA:BB:CC:00:11:22").unwrap();
+        let device = receiver(target, "127.0.0.1".parse().unwrap(), port);
+        let result = connect_by_route(
+            PairingRoute::UserPinPairing,
+            device,
+            StreamConfig::default(),
+            Some("1234"),
+            Some(&client_id),
+        )
+        .await;
+        assert!(result.is_err(), "the fake receiver closes after M1");
+
+        let (pin_start, m1) = receiver_task.await.unwrap();
+        assert!(pin_start.starts_with("post /pair-pin-start "), "{pin_start}");
+        assert!(m1.starts_with("post /pair-setup "), "{m1}");
+        assert_eq!(header(&m1, "x-apple-hkp"), Some("3"), "{m1}");
+        let id = client_id.to_ascii_lowercase();
+        let instance = id.replace(':', "");
+        for (name, want) in [
+            ("x-apple-device-id", id.as_str()),
+            ("dacp-id", instance.as_str()),
+            ("client-instance", instance.as_str()),
+        ] {
+            assert_eq!(header(&pin_start, name), Some(want), "{name} on /pair-pin-start: {pin_start}");
+            assert_eq!(header(&m1, name), Some(want), "{name} on pair-setup M1: {m1}");
+        }
     }
 }

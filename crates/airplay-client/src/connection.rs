@@ -26,7 +26,11 @@ use tokio::task::JoinHandle;
 use tokio::net::TcpStream;
 
 /// Generate a random MAC-like device ID for the client.
-fn generate_device_id() -> String {
+///
+/// Public so that a caller can announce one identity on `/pair-pin-start`
+/// and keep it for the pair-setup that follows
+/// ([`Connection::connect_with_pin_pairing_as`]).
+pub fn generate_device_id() -> String {
     use rand::Rng;
     let mut rng = rand::thread_rng();
     format!(
@@ -633,6 +637,24 @@ impl Connection {
     pub async fn connect_with_pin_pairing(device: Device, config: StreamConfig, pin: &str) -> Result<Self> {
         let client_device_id = generate_device_id();
         debug!("Using fresh device ID for PIN pairing session: {}", client_device_id);
+        Self::connect_with_pin_pairing_as(device, config, pin, &client_device_id).await
+    }
+
+    /// [`Self::connect_with_pin_pairing`] under a given client identity
+    /// (`X-Apple-Device-ID`, `DACP-ID`, `Client-Instance`).
+    ///
+    /// The receiver shows its one-time code to the sender that asked for it
+    /// on `/pair-pin-start`. owntone keeps one sender identity for the
+    /// `/pair-pin-start` and the pair-setup that follows on a new
+    /// connection; a fresh random identity for the pair-setup turns it into
+    /// a request from another sender (tune-server-rust#9379).
+    pub async fn connect_with_pin_pairing_as(
+        device: Device,
+        config: StreamConfig,
+        pin: &str,
+        client_device_id: &str,
+    ) -> Result<Self> {
+        let client_device_id = client_device_id.to_string();
 
         // 1. TCP connect
         let ip_addr = select_best_address(&device.addresses)
